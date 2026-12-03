@@ -4,6 +4,9 @@ import boto3
 import argparse
 import os
 import sys
+import re
+import time
+from email.utils import parsedate_to_datetime
 import pickle
 import gzip
 from datetime import datetime, timezone
@@ -15,12 +18,33 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from utils.azure_auth import get_sps_token_and_subscriptions
 from utils.slack_msg_sender import send_slack_message
 
+def quota_wait_seconds(headers):
+    waits = []
+    retry_after = headers.get("Retry-After", "")
+    if retry_after.isdigit():
+        waits.append(int(retry_after))
+    elif retry_after:
+        try:
+            deadline = parsedate_to_datetime(retry_after)
+            waits.append(max(0, (deadline - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    reset = headers.get("x-ms-user-quota-resets-after", "")
+    match = re.fullmatch(r"(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", reset)
+    if match:
+        hours, minutes, seconds = match.groups()
+        waits.append(int(hours) * 3600 + int(minutes) * 60 + float(seconds))
+    # The observed Resource Graph quota window is five seconds when headers are missing.
+    return max(waits, default=5) + 0.25
+
+
 def get_data(sps_token, skip_token, retry=3):
     try:
         headers = {
             "Authorization": f"Bearer {sps_token}",
         }
-        data = requests.post(
+        response = requests.post(
             "https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01",
             headers=headers,
             json={
@@ -34,12 +58,27 @@ def get_data(sps_token, skip_token, retry=3):
                     "resultFormat": "objectArray",
                     "$skipToken": skip_token
                 }
-            }).json()
+            })
+
+        if response.status_code == 429:
+            print(
+                f"[IF_QUOTA] status=429 remaining={response.headers.get('x-ms-user-quota-remaining')} "
+                f"reset={response.headers.get('x-ms-user-quota-resets-after')} "
+                f"retry_after={response.headers.get('Retry-After')} "
+                f"request_id={response.headers.get('x-ms-correlation-request-id')}"
+            )
+            if retry > 1:
+                time.sleep(quota_wait_seconds(response.headers))
+            response.raise_for_status()
+
+        data = response.json()
 
         if not "data" in data:
             raise ValueError
 
         if len(data['data']) > 0:
+            if data.get("$skipToken") and response.headers.get("x-ms-user-quota-remaining") == "0":
+                time.sleep(quota_wait_seconds(response.headers))
             return data
         else:
             return None
